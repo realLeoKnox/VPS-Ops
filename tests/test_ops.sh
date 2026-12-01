@@ -119,10 +119,10 @@ assert_fail "sync_hosts removes old hostname"       grep -q "old-vps" "$HOSTS_TM
 echo
 echo "=== 3. CLI 调度、管道与 SpeedTest 临时模式检查 ==="
 ver_out="$(bash "$OPS_SH" --version)"
-assert_eq "CLI --version" "ops.sh v1.2.0" "$ver_out"
+assert_eq "CLI --version" "ops.sh v1.3.0" "$ver_out"
 
 pipe_ver="$(cat "$OPS_SH" | bash -s -- --version)"
-assert_eq "Piped bash -s -- --version" "ops.sh v1.2.0" "$pipe_ver"
+assert_eq "Piped bash -s -- --version" "ops.sh v1.3.0" "$pipe_ver"
 
 help_out="$(bash "$OPS_SH" --help)"
 assert_ok "CLI --help contains swap" grep -q "swap" <<< "$help_out"
@@ -155,6 +155,7 @@ assert_ok   "proxy mode 3 keeps password IN 600 env file" grep -q "p%40ss%3Aw%27
 assert_fail "proxy_test does not pass -4/-6 to curl" grep -Eq 'curl -[46]' "${FAKE_HOME}/.bashrc"
 assert_ok   "proxy mode 3 preserved existing line" grep -q "export FOO=bar" "${FAKE_HOME}/.bashrc"
 assert_ok   "proxy mode 3 generated bash-valid rc" bash -n "${FAKE_HOME}/.bashrc"
+assert_ok   "proxy mode 3 generated POSIX sh/ash-valid rc" sh -n "${FAKE_HOME}/.bashrc"
 
 # 验证权限为 600
 env_perm="$(stat -f '%Lp' "$ENV_FILE" 2>/dev/null || stat -c '%a' "$ENV_FILE")"
@@ -256,7 +257,39 @@ assert_ok   "ssh log filter matches user leo" grep -q "203.0.113.20" <<< "$ssh_f
 assert_fail "ssh log filter excludes non-matching root" grep -q "203.0.113.10" <<< "$ssh_filter"
 
 echo
-echo "=== 6. 非 root 拦截与 errexit 隔离检查 ==="
+echo "=== 6. Alpine / BusyBox 兼容单元测试 ==="
+# 模拟 Alpine BusyBox df 超长设备名折行输出
+BUSYBOX_DF_WRAP="$(printf 'Filesystem                Size      Used Available Use%% Mounted on\n/dev/disk/by-uuid/1111-2222-3333-4444\n                         20.0G      1.2G     17.8G   6%% /\n' | parse_df_output)"
+assert_eq "parse_df_output joins BusyBox wrapped line" \
+  "/dev/disk/by-uuid/1111-2222-3333-4444 20.0G 1.2G 17.8G 6% /" \
+  "$(awk '{print $1,$2,$3,$4,$5,$6}' <<< "$BUSYBOX_DF_WRAP")"
+
+GNU_DF_SINGLE="$(printf 'Filesystem      Size  Used Avail Use%% Mounted on\n/dev/vda1        40G   12G   26G  32%% /\n' | parse_df_output)"
+assert_eq "parse_df_output handles single-line df" \
+  "/dev/vda1 40G 12G 26G 32% /" \
+  "$(awk '{print $1,$2,$3,$4,$5,$6}' <<< "$GNU_DF_SINGLE")"
+
+# 模拟 /proc/meminfo 格式化（替代 BusyBox 不支持的 free -h）
+MEMINFO_TMP="${TMP_DIR}/meminfo"
+cat > "$MEMINFO_TMP" <<'MEMEOF'
+MemTotal:        2097152 kB
+MemFree:          524288 kB
+MemAvailable:    1048576 kB
+Buffers:          131072 kB
+Cached:           393216 kB
+SwapTotal:       1048576 kB
+SwapFree:         786432 kB
+MEMEOF
+mem_tbl="$(format_meminfo_table "$MEMINFO_TMP")"
+assert_ok "format_meminfo_table prints Mem 2.0Gi"  grep -q 'Mem:.*2\.0Gi' <<< "$mem_tbl"
+assert_ok "format_meminfo_table prints Swap 1.0Gi" grep -q 'Swap:.*1\.0Gi' <<< "$mem_tbl"
+
+# 模拟 Alpine /var/log/messages 格式的 sshd 日志
+ALPINE_LOG="$(printf 'Dec  1 11:30:12 alpine auth.info sshd[456]: Accepted publickey for root from 203.0.113.5 port 55123 ssh2\n' | render_ssh_log_report accepted "" 5)"
+assert_ok "render_ssh_log_report parses Alpine messages format" grep -q "203.0.113.5" <<< "$ALPINE_LOG"
+
+echo
+echo "=== 7. 非 root 拦截与 errexit 隔离检查 ==="
 if [[ "$(id -u)" -ne 0 ]]; then
   bbr_out="$(OPS_USE_STDIN=1 bash "$OPS_SH" bbr 2>&1 || true)"
   assert_ok   "non-root bbr shows root error" grep -q "需要 root 权限" <<< "$bbr_out"

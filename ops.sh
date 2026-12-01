@@ -6,7 +6,7 @@
 
 set -u
 
-OPS_VERSION="1.2.0"
+OPS_VERSION="1.3.0"
 OPS_REPO_RAW_URL="https://raw.githubusercontent.com/realLeoKnox/VPS-Ops/main/ops.sh"
 OPS_SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 
@@ -175,6 +175,145 @@ detect_os_name() {
   fi
 }
 
+is_alpine() {
+  [[ -f /etc/alpine-release ]]
+}
+
+detect_virt_type() {
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    systemd-detect-virt 2>/dev/null || echo "unknown"
+    return 0
+  fi
+  if [[ -f /.dockerenv ]]; then
+    echo "docker"
+  elif [[ -f /run/.containerenv ]]; then
+    echo "podman"
+  elif [[ -r /proc/1/environ ]] && tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -qi '^container=lxc'; then
+    echo "lxc"
+  elif [[ -f /proc/user_beancounters ]]; then
+    echo "openvz"
+  else
+    echo "unknown"
+  fi
+}
+
+# 兼容 GNU/BSD/BusyBox df：自动合并超长设备名导致的折行输出
+parse_df_output() {
+  awk '
+    NR == 1 { next }
+    NF == 1 { dev = $1; next }
+    {
+      if (dev != "") {
+        $0 = dev " " $0
+        dev = ""
+      }
+      print
+      exit
+    }
+  '
+}
+
+df_root_line() {
+  df "$@" / 2>/dev/null | parse_df_output
+}
+
+get_root_fstype() {
+  local fs=""
+  if [[ -r /proc/mounts ]]; then
+    fs="$(awk '$2 == "/" { t = $3 } END { print t }' /proc/mounts 2>/dev/null || true)"
+  fi
+  if [[ -z "$fs" ]]; then
+    fs="$(df_root_line -T | awk '{print $2}')"
+  fi
+  printf '%s' "${fs:-unknown}"
+}
+
+# 兼容 GNU free 与 Alpine BusyBox（优先 /proc/meminfo，避免 BusyBox free 不支持 -h / 缺 available 列）
+format_meminfo_table() {
+  local meminfo_file="${1:-/proc/meminfo}"
+  awk '
+    function h(kb) {
+      if (kb >= 1048576) return sprintf("%.1fGi", kb / 1048576)
+      if (kb >= 1024)    return sprintf("%.0fMi", kb / 1024)
+      return sprintf("%dKi", kb)
+    }
+    /^MemTotal:/     { mt = $2 }
+    /^MemFree:/      { mf = $2 }
+    /^MemAvailable:/ { ma = $2; has_ma = 1 }
+    /^Buffers:/      { mb = $2 }
+    /^Cached:/       { mc = $2 }
+    /^SwapTotal:/    { st = $2 }
+    /^SwapFree:/     { sf = $2 }
+    END {
+      if (!has_ma) ma = mf + mb + mc
+      mu = mt - ma; if (mu < 0) mu = 0
+      su = st - sf; if (su < 0) su = 0
+      printf "              total        used        avail\n"
+      printf "Mem:      %9s   %9s   %9s\n", h(mt), h(mu), h(ma)
+      printf "Swap:     %9s   %9s   %9s\n", h(st), h(su), h(sf)
+    }
+  ' "$meminfo_file"
+}
+
+show_mem_human() {
+  if command -v free >/dev/null 2>&1 && free -h >/dev/null 2>&1; then
+    free -h
+  elif [[ -r /proc/meminfo ]]; then
+    format_meminfo_table /proc/meminfo
+  else
+    echo "（当前系统无法获取内存信息）"
+  fi
+}
+
+get_swap_compact() {
+  if command -v free >/dev/null 2>&1 && free -h >/dev/null 2>&1; then
+    free -h | awk '/^Swap:/{print $3 "/" $2}'
+  elif [[ -r /proc/meminfo ]]; then
+    awk '
+      function h(kb) {
+        if (kb >= 1048576) return sprintf("%.1fG", kb / 1048576)
+        if (kb >= 1024)    return sprintf("%.0fM", kb / 1024)
+        return sprintf("%dK", kb)
+      }
+      /^SwapTotal:/ { st = $2 }
+      /^SwapFree:/  { sf = $2 }
+      END {
+        su = st - sf; if (su < 0) su = 0
+        printf "%s/%s", h(su), h(st)
+      }
+    ' /proc/meminfo
+  else
+    printf '%s' "-"
+  fi
+}
+
+is_swapfile_active() {
+  local target="$1"
+  if [[ -r /proc/swaps ]]; then
+    awk 'NR > 1 { print $1 }' /proc/swaps | grep -qx "$target"
+  elif command -v swapon >/dev/null 2>&1; then
+    swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$target"
+  else
+    return 1
+  fi
+}
+
+show_swap_devices() {
+  if command -v swapon >/dev/null 2>&1 && swapon --show >/dev/null 2>&1; then
+    local out
+    out="$(swapon --show 2>/dev/null || true)"
+    [[ -n "$out" ]] && printf '%s\n' "$out" || echo "（无）"
+  elif [[ -r /proc/swaps ]]; then
+    if (( $(wc -l < /proc/swaps) > 1 )); then
+      cat /proc/swaps
+    else
+      echo "（无）"
+    fi
+  else
+    echo "（无）"
+  fi
+}
+
 # 安全合并 Docker daemon.json 的日志轮转配置（保留已有字段）
 configure_docker_log_rotation() {
   local max_size="${1:-50m}" max_file="${2:-3}"
@@ -218,6 +357,12 @@ PY
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then
     if confirm_yn "是否立即重启 docker 服务使新日志配置生效（会影响运行中容器）？" N; then
       systemctl restart docker || warn "重启 docker 失败，请手动检查"
+    else
+      msg "已保存配置，下次重启 docker 后对新建容器生效。"
+    fi
+  elif command -v rc-service >/dev/null 2>&1 && rc-service docker status >/dev/null 2>&1; then
+    if confirm_yn "是否立即重启 docker 服务使新日志配置生效（会影响运行中容器）？" N; then
+      rc-service docker restart || warn "重启 docker 失败，请手动检查"
     else
       msg "已保存配置，下次重启 docker 后对新建容器生效。"
     fi
@@ -294,6 +439,9 @@ mod_hostname() {
   else
     hostname "$new"
     printf '%s\n' "$new" > /etc/hostname
+    if command -v rc-service >/dev/null 2>&1 && [[ -x /etc/init.d/hostname ]]; then
+      rc-service hostname restart >/dev/null 2>&1 || true
+    fi
   fi
 
   sync_hosts_file /etc/hosts "$old" "$new"
@@ -313,24 +461,40 @@ mod_slim() {
   require_root || return 1
   printf '\n%s=== 系统瘦身拳 ===%s\n' "$C_BOLD" "$C_RESET"
 
-  local log_max tmp_days docker_log_max
-  read_prompt log_max "journald 最大日志体积" "100M" || return 1
+  local has_journald=0 has_docker=0
+  if command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    has_journald=1
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    has_docker=1
+  fi
+
+  local log_max="100M" tmp_days="7" docker_log_max="50M"
+  if (( has_journald == 1 )); then
+    read_prompt log_max "journald 最大日志体积" "100M" || return 1
+  fi
   read_prompt tmp_days "清理多少天未修改且未访问的临时文件" "7" || return 1
-  read_prompt docker_log_max "截断超过该体积的 Docker 容器日志" "50M" || return 1
+  if (( has_docker == 1 )); then
+    read_prompt docker_log_max "截断超过该体积的 Docker 容器日志" "50M" || return 1
+  fi
 
   if [[ ! "$tmp_days" =~ ^[0-9]+$ ]]; then
     err "天数必须是非负整数"
     return 1
   fi
 
-  used_kb() { df -Pk / | awk 'NR==2{print $3}'; }
+  used_kb() {
+    local kb
+    kb="$(df_root_line -k | awk '{print $3}')"
+    [[ "$kb" =~ ^[0-9]+$ ]] && printf '%s' "$kb" || printf '0'
+  }
 
   local before_kb io_prefix=()
   before_kb="$(used_kb)"
   command -v nice >/dev/null 2>&1 && io_prefix+=(nice -n 19)
   command -v ionice >/dev/null 2>&1 && io_prefix+=(ionice -c3)
 
-  if command -v journalctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+  if (( has_journald == 1 )); then
     step "journald 限制为 ${log_max}"
     mkdir -p /etc/systemd/journald.conf.d
     printf '[Journal]\nSystemMaxUse=%s\n' "$log_max" > /etc/systemd/journald.conf.d/99-size.conf
@@ -365,18 +529,30 @@ mod_slim() {
   fi
 
   step "删除轮转后的旧日志"
-  "${io_prefix[@]}" find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.[0-9]' -o -name '*.old' \) -delete 2>/dev/null || true
+  if [[ -d /var/log ]]; then
+    "${io_prefix[@]}" find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.[0-9]' -o -name '*.old' \) -exec rm -f {} + 2>/dev/null || true
+  fi
 
-  # 使用 -mtime 与 -atime 双条件，避免 relatime/noatime 下误删仍被写入的临时文件
+  # 使用 -mtime 与 -atime 双条件，并用 -exec rm -f 兼容所有 BusyBox find 版本
   step "清理 ${tmp_days} 天未修改且未访问的临时文件"
-  "${io_prefix[@]}" find /tmp /var/tmp -xdev -mindepth 1 -type f -mtime "+${tmp_days}" -atime "+${tmp_days}" -delete 2>/dev/null || true
+  local tmp_dirs=()
+  [[ -d /tmp ]] && tmp_dirs+=(/tmp)
+  [[ -d /var/tmp ]] && tmp_dirs+=(/var/tmp)
+  if (( ${#tmp_dirs[@]} > 0 )); then
+    "${io_prefix[@]}" find "${tmp_dirs[@]}" -xdev -mindepth 1 -type f -mtime "+${tmp_days}" -atime "+${tmp_days}" -exec rm -f {} + 2>/dev/null || true
+  fi
 
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if (( has_docker == 1 )); then
     step "Docker：悬空镜像、构建缓存、超过 ${docker_log_max} 的容器日志"
     docker image prune -f >/dev/null || true
     docker builder prune -f >/dev/null 2>&1 || true
     if [[ -d /var/lib/docker/containers ]]; then
-      find /var/lib/docker/containers -name '*-json.log' -size "+${docker_log_max}" -exec truncate -s 0 {} + 2>/dev/null || true
+      local docker_mb docker_kb
+      if docker_mb="$(parse_size_to_mb "$docker_log_max")"; then
+        docker_kb=$((docker_mb * 1024))
+        # BusyBox find 兼容 +<N>k 语法，且使用 : > "$f" 避免最小系统缺少 truncate
+        find /var/lib/docker/containers -name '*-json.log' -size "+${docker_kb}k" -exec sh -c 'for f in "$@"; do : > "$f"; done' _ {} + 2>/dev/null || true
+      fi
     fi
 
     if [[ ! -f /etc/docker/daemon.json ]] || ! grep -q '"max-size"' /etc/docker/daemon.json 2>/dev/null; then
@@ -392,7 +568,7 @@ mod_slim() {
   after_kb="$(used_kb)"
   freed_mb=$(( (before_kb - after_kb) / 1024 ))
   printf '\n'
-  df -h / | awk -v f="$freed_mb" 'NR==2{printf "根分区：已用 %s / %s（%s），本次释放 %s MB\n",$3,$2,$5,f}'
+  df_root_line -h | awk -v f="$freed_mb" '{printf "根分区：已用 %s / %s（%s），本次释放 %s MB\n",$3,$2,$5,f}'
 }
 
 # ==============================================================================
@@ -403,10 +579,8 @@ mod_bbr() {
   require_root || return 1
   printf '\n%s=== 开启 TCP BBR ===%s\n' "$C_BOLD" "$C_RESET"
 
-  local virt=""
-  if command -v systemd-detect-virt >/dev/null 2>&1; then
-    virt="$(systemd-detect-virt 2>/dev/null || true)"
-  fi
+  local virt
+  virt="$(detect_virt_type)"
   case "$virt" in
     lxc*|openvz|docker|podman)
       err "检测到容器环境 (${virt})，无法直接修改内核开启 BBR。"
@@ -433,8 +607,16 @@ mod_bbr() {
 
   mkdir -p /etc/modules-load.d /etc/sysctl.d
   printf 'tcp_bbr\n' > /etc/modules-load.d/bbr.conf
+  # Alpine/OpenRC 兼容：若存在 /etc/modules 也追加 tcp_bbr
+  if [[ -f /etc/modules ]] && ! grep -qx 'tcp_bbr' /etc/modules 2>/dev/null; then
+    printf 'tcp_bbr\n' >> /etc/modules
+  fi
   printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' > /etc/sysctl.d/99-bbr.conf
-  sysctl --system >/dev/null
+
+  # BusyBox sysctl 不支持 --system，自动回退 sysctl -p
+  if ! sysctl --system >/dev/null 2>&1; then
+    sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null
+  fi
 
   ok "cc=$(sysctl -n net.ipv4.tcp_congestion_control)  qdisc=$(sysctl -n net.core.default_qdisc)"
 }
@@ -448,16 +630,18 @@ mod_swap() {
 
   local swapfile="/swapfile"
   local root_fstype
-  root_fstype="$(df -T / 2>/dev/null | awk 'NR==2{print $2}')"
+  root_fstype="$(get_root_fstype)"
 
   show_swap_state() {
     echo "当前内存与 Swap："
-    free -h 2>/dev/null || true
+    show_mem_human
     echo
     echo "当前已启用 Swap 设备："
-    swapon --show 2>/dev/null || echo "（无）"
+    show_swap_devices
     echo
-    echo "根分区：文件系统 ${root_fstype:-unknown}，可用 $(df -h / | awk 'NR==2{print $4 " / " $2 " (已用 " $5 ")"}')"
+    local root_disk_desc
+    root_disk_desc="$(df_root_line -h | awk '{print $4 " / " $2 " (已用 " $5 ")"}')"
+    echo "根分区：文件系统 ${root_fstype:-unknown}，可用 ${root_disk_desc:-未知}"
     if [[ -r /proc/sys/vm/swappiness ]]; then
       echo "当前 vm.swappiness：$(cat /proc/sys/vm/swappiness)"
     fi
@@ -474,7 +658,7 @@ mod_swap() {
 
   case "$op" in
     1)
-      local size_in size_mb avail_mb
+      local size_in size_mb avail_kb avail_mb
       read_prompt size_in "请输入目标 Swap 大小（如 512M / 1G / 2G，纯数字默认 MB）" "1G" || return 1
       if ! size_mb="$(parse_size_to_mb "$size_in")"; then
         err "无效大小格式：${size_in}"
@@ -485,19 +669,22 @@ mod_swap() {
       if [[ -f "$swapfile" ]]; then
         cur_file_mb=$(( $(stat -c '%s' "$swapfile" 2>/dev/null || echo 0) / 1024 / 1024 ))
       fi
-      avail_mb="$(df -Pm / | awk 'NR==2{print $4}')"
+      avail_kb="$(df_root_line -k | awk '{print $4}')"
+      avail_mb=$(( ${avail_kb:-0} / 1024 ))
       local effective_avail=$(( avail_mb + cur_file_mb ))
       if (( size_mb >= effective_avail - 128 )); then
         err "目标大小 ${size_mb}MB 超出根分区安全可用空间（约 ${effective_avail}MB，已预留 128MB 缓冲）。"
         return 1
       fi
 
-      if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$swapfile"; then
+      if is_swapfile_active "$swapfile"; then
         warn "检测到已启用 ${swapfile}（约 ${cur_file_mb}MB），修改大小需要先 swapoff。"
-        local swap_used_mb mem_avail_mb
-        swap_used_mb="$(free -m | awk '/^Swap:/{print $3}')"
-        mem_avail_mb="$(free -m | awk '/^Mem:/{print $7}')"
-        if [[ -n "$swap_used_mb" && -n "$mem_avail_mb" ]] && (( swap_used_mb > mem_avail_mb )); then
+        local swap_used_mb=0 mem_avail_mb=0
+        if [[ -r /proc/meminfo ]]; then
+          swap_used_mb="$(awk '/^SwapTotal:/{t=$2} /^SwapFree:/{f=$2} END{u=t-f; print (u>0 ? int(u/1024) : 0)}' /proc/meminfo)"
+          mem_avail_mb="$(awk '/^MemAvailable:/{a=$2;h=1} /^MemFree:/{f=$2} /^Buffers:/{b=$2} /^Cached:/{c=$2} END{print int((h?a:f+b+c)/1024)}' /proc/meminfo)"
+        fi
+        if (( swap_used_mb > mem_avail_mb )); then
           warn "当前已用 Swap (${swap_used_mb}MB) 大于可用内存 (${mem_avail_mb}MB)，swapoff 可能触发 OOM！"
         fi
         confirm_yn "确认先关闭并重建 ${swapfile} 为 ${size_mb}MB？" N || { msg "已取消"; return 0; }
@@ -551,8 +738,8 @@ mod_swap() {
       fi
 
       ok "Swap 配置完成！"
-      swapon --show
-      free -h
+      show_swap_devices
+      show_mem_human
       ;;
 
     2)
@@ -569,20 +756,24 @@ mod_swap() {
       ;;
 
     3)
-      if [[ ! -e "$swapfile" ]] && ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$swapfile"; then
+      if [[ ! -e "$swapfile" ]] && ! is_swapfile_active "$swapfile"; then
         warn "未检测到 ${swapfile}"
         return 0
       fi
       confirm_yn "确认关闭并彻底删除 ${swapfile}？" N || { msg "已取消"; return 0; }
-      if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$swapfile"; then
+      if is_swapfile_active "$swapfile"; then
         swapoff "$swapfile" || { err "swapoff 失败"; return 1; }
       fi
       rm -f "$swapfile"
       if [[ -f /etc/fstab ]]; then
-        sed -i -E "\|^${swapfile}[[:space:]]|d" /etc/fstab
+        local tmp_fstab
+        tmp_fstab="$(mktemp)"
+        awk -v sf="$swapfile" '$1 != sf' /etc/fstab > "$tmp_fstab"
+        cat "$tmp_fstab" > /etc/fstab
+        rm -f "$tmp_fstab"
       fi
       ok "已删除 ${swapfile} 并移除 /etc/fstab 对应条目。"
-      free -h
+      show_mem_human
       ;;
 
     0)
@@ -684,11 +875,28 @@ mod_speedtest() {
 
   local server_id=""
   read_prompt server_id "指定测速节点 Server ID（留空自动选择最佳节点）" "" || return 1
-  if [[ -n "$server_id" ]]; then
-    if [[ ! "$server_id" =~ ^[0-9]+$ ]]; then
-      err "Server ID 必须是纯数字"
+  if [[ -n "$server_id" ]] && [[ ! "$server_id" =~ ^[0-9]+$ ]]; then
+    err "Server ID 必须是纯数字"
+    return 1
+  fi
+
+  # Alpine (musl) 下官方 Ookla 二进制依赖 glibc，需要 gcompat + libstdc++ 兼容层
+  if is_alpine && ! "$bin_path" --version >/dev/null 2>&1; then
+    warn "检测到 Alpine Linux (musl)，官方 Ookla SpeedTest 二进制需要 gcompat 与 libstdc++ 兼容层。"
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]] && command -v apk >/dev/null 2>&1; then
+      if confirm_yn "是否通过 apk 安装 gcompat 和 libstdc++ 后继续测速？" Y; then
+        apk add --no-cache gcompat libstdc++ || { err "安装兼容层失败"; return 1; }
+      else
+        msg "已取消（也可手动安装 apk add py3-speedtest-cli 使用 Python 版测速）"
+        return 1
+      fi
+    else
+      err "请以 root 运行：apk add gcompat libstdc++，然后重试。"
       return 1
     fi
+  fi
+
+  if [[ -n "$server_id" ]]; then
     "$bin_path" --accept-license --accept-gdpr -s "$server_id"
   else
     "$bin_path" --accept-license --accept-gdpr
@@ -718,6 +926,10 @@ mod_gost() {
   trap '[[ -z "${TMP:-}" ]] || rm -rf -- "$TMP"' EXIT
 
   require_root || return 1
+  if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
+    err "GOST 实例管理器当前依赖 systemd（检测不到运行中的 systemd，如 Alpine OpenRC 环境暂不支持托管 systemd unit）。"
+    return 1
+  fi
   require_cmds systemctl python3 curl tar sha256sum awk grep ss install mktemp cp || return 1
 
   local ARCH="" BINARY="" SVC="" UNIT="" DROP="" CONF="" BK=""
@@ -1739,8 +1951,9 @@ SCRIPT
 
     chmod 755 "$INSTALL_PATH"
 
-    step "[3/5] 写入 systemd service..."
-    cat > "$SERVICE_FILE" <<EOF_SERVICE
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      step "[3/5] 写入 systemd service..."
+      cat > "$SERVICE_FILE" <<EOF_SERVICE
 [Unit]
 Description=Cloudflare DDNS Update
 After=network-online.target
@@ -1752,8 +1965,8 @@ TimeoutStartSec=60
 ExecStart=${INSTALL_PATH}
 EOF_SERVICE
 
-    step "[4/5] 写入 systemd timer..."
-    cat > "$TIMER_FILE" <<'EOF_TIMER'
+      step "[4/5] 写入 systemd timer..."
+      cat > "$TIMER_FILE" <<'EOF_TIMER'
 [Unit]
 Description=Run Cloudflare DDNS every 5 minutes
 
@@ -1768,12 +1981,23 @@ Unit=cf-ddns.service
 WantedBy=timers.target
 EOF_TIMER
 
-    step "[5/5] 启用 systemd timer..."
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      step "[5/5] 启用 systemd timer..."
       systemctl daemon-reload
       systemctl enable --now cf-ddns.timer
     else
-      warn "未检测到 systemd，跳过 timer 启用（可通过 cron 定时执行 ${INSTALL_PATH}）。"
+      step "[3/5] 非 systemd 环境（如 Alpine OpenRC），改为配置 cron 每 5 分钟执行..."
+      local cron_line="*/5 * * * * ${INSTALL_PATH} >> /var/log/cf-ddns.log 2>&1"
+      local cur_cron
+      cur_cron="$(crontab -l 2>/dev/null | grep -v "${INSTALL_PATH}" || true)"
+      {
+        [[ -n "$cur_cron" ]] && printf '%s\n' "$cur_cron"
+        printf '%s\n' "$cron_line"
+      } | crontab -
+      if command -v rc-update >/dev/null 2>&1 && [[ -x /etc/init.d/crond ]]; then
+        rc-update add crond default >/dev/null 2>&1 || true
+        rc-service crond start >/dev/null 2>&1 || true
+      fi
+      ok "已写入 root crontab（日志输出到 /var/log/cf-ddns.log）"
     fi
 
     echo
@@ -1784,7 +2008,11 @@ EOF_TIMER
 
     echo
     ok "Cloudflare DDNS 安装完成！"
-    echo "常用命令：cf-ddns.sh | cf-ddns.sh --force | cf-ddns.sh --reset | systemctl status cf-ddns.timer | journalctl -u cf-ddns.service"
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+      echo "常用命令：cf-ddns.sh | cf-ddns.sh --force | cf-ddns.sh --reset | systemctl status cf-ddns.timer | journalctl -u cf-ddns.service"
+    else
+      echo "常用命令：cf-ddns.sh | cf-ddns.sh --force | cf-ddns.sh --reset | crontab -l | tail -n 30 /var/log/cf-ddns.log"
+    fi
   }
 
   printf '\n%s=== Cloudflare DDNS 管理 ===%s\n' "$C_BOLD" "$C_RESET"
@@ -1792,8 +2020,8 @@ EOF_TIMER
     echo "检测到已安装：${INSTALL_PATH}"
     echo "1) 立即执行一次 DDNS 强制同步（--force）"
     echo "2) 重新配置（--reset）"
-    echo "3) 查看定时器状态与最近日志"
-    echo "4) 重新安装/升级主程序与 systemd timer"
+    echo "3) 查看定时任务状态与最近日志"
+    echo "4) 重新安装/升级主程序与定时任务"
     echo "0) 返回"
     local op
     read_prompt op "请选择操作" "1" || return 1
@@ -1801,9 +2029,17 @@ EOF_TIMER
       1) "$INSTALL_PATH" --force ;;
       2) "$INSTALL_PATH" --reset ;;
       3)
-        systemctl --no-pager status cf-ddns.timer || true
-        printf '\n'
-        journalctl -u cf-ddns.service -n 20 --no-pager || true
+        if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+          systemctl --no-pager status cf-ddns.timer || true
+          printf '\n'
+          journalctl -u cf-ddns.service -n 20 --no-pager || true
+        else
+          echo "[crontab]"
+          crontab -l 2>/dev/null | grep -F "$INSTALL_PATH" || echo "（未找到 cron 条目）"
+          echo
+          echo "[/var/log/cf-ddns.log 最近 20 行]"
+          tail -n 20 /var/log/cf-ddns.log 2>/dev/null || echo "（暂无日志）"
+        fi
         ;;
       4) ddns_install_all ;;
       0) msg "返回主菜单" ;;
@@ -2130,11 +2366,14 @@ proxy_test() {
     local HTTP_CODE EXIT_IP IPV4_IP IPV6_IP
     echo "[1] 测试 HTTPS 连通性..."
     HTTP_CODE=\$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 5 --max-time 10 https://www.google.com 2>/dev/null || true)
-    if [[ "\$HTTP_CODE" =~ ^(200|204|301|302|307|308)$ ]]; then
-        echo "[成功] Google 可访问，HTTP \$HTTP_CODE"
-    else
-        echo "[失败] Google 测试失败，HTTP \${HTTP_CODE:-无响应}"
-    fi
+    case "\$HTTP_CODE" in
+        200|204|301|302|307|308)
+            echo "[成功] Google 可访问，HTTP \$HTTP_CODE"
+            ;;
+        *)
+            echo "[失败] Google 测试失败，HTTP \${HTTP_CODE:-无响应}"
+            ;;
+    esac
     echo
     echo "[2] 查询默认出口 IP..."
     EXIT_IP=\$(curl -fsS --connect-timeout 5 --max-time 10 https://api64.ipify.org 2>/dev/null || true)
@@ -2207,21 +2446,37 @@ BLOCK
 mod_docker() {
   set -e
   require_root || return 1
-  require_cmds curl || return 1
   printf '\n%s=== 安装 Docker ===%s\n' "$C_BOLD" "$C_RESET"
+
+  install_docker_pkg() {
+    if is_alpine && command -v apk >/dev/null 2>&1; then
+      step "检测到 Alpine Linux，使用 apk 安装 docker 与 docker-cli-compose..."
+      apk add --no-cache docker docker-cli-compose
+    else
+      require_cmds curl || return 1
+      curl -fsSL --connect-timeout 15 https://get.docker.com | sh
+    fi
+  }
 
   if command -v docker >/dev/null 2>&1; then
     ok "已检测到 Docker: $(docker --version 2>/dev/null || true)"
-    if confirm_yn "是否仍要重新运行官方安装脚本？" N; then
-      curl -fsSL --connect-timeout 15 https://get.docker.com | sh
+    if confirm_yn "是否仍要重新安装/升级 Docker？" N; then
+      install_docker_pkg
     fi
   else
-    confirm_yn "确认通过官方脚本 https://get.docker.com 安装 Docker？" Y || { msg "已取消"; return 0; }
-    curl -fsSL --connect-timeout 15 https://get.docker.com | sh
+    if is_alpine; then
+      confirm_yn "确认在 Alpine 上通过 apk 安装 Docker？" Y || { msg "已取消"; return 0; }
+    else
+      confirm_yn "确认通过官方脚本 https://get.docker.com 安装 Docker？" Y || { msg "已取消"; return 0; }
+    fi
+    install_docker_pkg
   fi
 
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl enable --now docker || warn "启用 docker 服务失败，请手动检查"
+  elif command -v rc-update >/dev/null 2>&1 && command -v rc-service >/dev/null 2>&1; then
+    rc-update add docker default >/dev/null 2>&1 || true
+    rc-service docker start || warn "启动 OpenRC docker 服务失败，请手动检查"
   fi
 
   ok "Docker 状态：$(docker --version 2>/dev/null || echo '未找到 docker 命令')"
@@ -2250,7 +2505,7 @@ mod_status() {
   printf '\n%s=== 系统信息与状态速查 ===%s\n' "$C_BOLD" "$C_RESET"
   local os_name virt cc qdisc
   os_name="$(detect_os_name)"
-  virt="$(systemd-detect-virt 2>/dev/null || echo 'unknown')"
+  virt="$(detect_virt_type)"
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 'N/A')"
   qdisc="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo 'N/A')"
 
@@ -2263,18 +2518,20 @@ mod_status() {
   printf 'Docker    : %s\n' "$(docker --version 2>/dev/null || echo '未安装')"
 
   printf '\n%s[内存与 Swap]%s\n' "$C_CYAN" "$C_RESET"
-  if command -v free >/dev/null 2>&1; then
-    free -h
-  else
-    echo "（当前系统无 free 命令）"
-  fi
+  show_mem_human
 
   printf '\n%s[磁盘使用 (根分区)]%s\n' "$C_CYAN" "$C_RESET"
-  df -h /
+  df_root_line -h | awk '{printf "设备: %s | 总计: %s | 已用: %s (%s) | 可用: %s\n", $1, $2, $3, $5, $4}'
 
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     printf '\n%s[相关 systemd 服务]%s\n' "$C_CYAN" "$C_RESET"
     systemctl list-units --all 'gost-*.service' 'cf-ddns.timer' 'docker.service' --no-pager 2>/dev/null || true
+  elif command -v rc-service >/dev/null 2>&1; then
+    printf '\n%s[相关 OpenRC 服务]%s\n' "$C_CYAN" "$C_RESET"
+    local svc
+    for svc in sshd docker crond; do
+      [[ -x "/etc/init.d/${svc}" ]] && rc-service "$svc" status 2>/dev/null || true
+    done
   fi
 
   if command -v curl >/dev/null 2>&1; then
@@ -2803,9 +3060,16 @@ EOF
       fi
       new_port=$((10#$new_port))
 
-      if command -v ss >/dev/null 2>&1 && ss -H -lntp 2>/dev/null | grep -Ev 'sshd|systemd' | awk '{print $4}' | grep -Eq ":${new_port}$"; then
-        err "端口 ${new_port} 已被其他非 SSH 进程占用！"
-        return 1
+      if command -v ss >/dev/null 2>&1; then
+        if ss -H -lntp 2>/dev/null | grep -Ev 'sshd|systemd' | awk '{print $4}' | grep -Eq ":${new_port}$"; then
+          err "端口 ${new_port} 已被其他非 SSH 进程占用！"
+          return 1
+        fi
+      elif command -v netstat >/dev/null 2>&1; then
+        if netstat -lntp 2>/dev/null | grep -Ev 'sshd|systemd' | awk '{print $4}' | grep -Eq ":${new_port}$"; then
+          err "端口 ${new_port} 已被其他非 SSH 进程占用！"
+          return 1
+        fi
       fi
 
       confirm_yn "确认将 SSH 端口修改为 ${new_port}？" N || { msg "已取消"; return 0; }
@@ -3030,7 +3294,11 @@ EOF
       printf '\n%s[sshd -T 关键生效配置]%s\n' "$C_CYAN" "$C_RESET"
       sshd -T 2>/dev/null | grep -E '^(port|listenaddress|permitrootlogin|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|maxauthtries|allowusers|allowgroups) ' || true
       printf '\n%s[SSH 监听端口]%s\n' "$C_CYAN" "$C_RESET"
-      ss -H -lntp 2>/dev/null | grep -E 'sshd|systemd' || true
+      if command -v ss >/dev/null 2>&1; then
+        ss -H -lntp 2>/dev/null | grep -E 'sshd|systemd' || true
+      elif command -v netstat >/dev/null 2>&1; then
+        netstat -lntp 2>/dev/null | grep -E 'sshd|systemd' || true
+      fi
       if [[ -f "$SSHD_DROP_FILE" ]]; then
         printf '\n%s[%s]%s\n' "$C_CYAN" "$SSHD_DROP_FILE" "$C_RESET"
         cat "$SSHD_DROP_FILE"
@@ -3085,12 +3353,16 @@ mod_ssh_logs() {
       LOG_SOURCE="file"
       LOG_FILE="/var/log/secure"
       return 0
+    elif [[ -r /var/log/messages ]]; then
+      LOG_SOURCE="file"
+      LOG_FILE="/var/log/messages"
+      return 0
     fi
     return 1
   }
 
   if ! detect_ssh_log_source; then
-    err "无法读取 SSH 日志（需要 root/adm 权限，或系统尚未产生 sshd/auth.log/secure 日志）。"
+    err "无法读取 SSH 日志（需要 root/adm 权限，或系统尚未产生 sshd / auth.log / secure / messages 日志）。"
     return 1
   fi
 
@@ -3178,7 +3450,14 @@ mod_ssh_logs() {
         if [[ "$LOG_SOURCE" == "journald" ]]; then
           journalctl "${JOURNAL_ARGS[@]}" -n 20 -f
         else
-          tail -n 20 -F "$LOG_FILE" | grep --line-buffered -E 'sshd(\[[0-9]+\])?:'
+          # 兼容 BusyBox tail/grep（不支持 -F 或 --line-buffered）
+          local tail_flag="-f"
+          tail --help 2>&1 | grep -q -- '-F' && tail_flag="-F"
+          if grep --help 2>&1 | grep -q -- '--line-buffered'; then
+            tail -n 20 "$tail_flag" "$LOG_FILE" | grep --line-buffered -E 'sshd(\[[0-9]+\])?:'
+          else
+            tail -n 20 "$tail_flag" "$LOG_FILE" | awk '/sshd(\[[0-9]+\])?:/ { print; fflush() }'
+          fi
         fi
       ) | awk -v g="$C_GREEN" -v r="$C_RED" -v y="$C_YELLOW" -v n="$C_RESET" '
         /Accepted /        { print g $0 n; fflush(); next }
@@ -3203,12 +3482,8 @@ print_banner() {
   os_name="$(detect_os_name)"
   arch="$(uname -m)"
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '-')"
-  disk_info="$(df -h / 2>/dev/null | awk 'NR==2{print $3 "/" $2 " (" $5 ")"}')"
-  if command -v free >/dev/null 2>&1; then
-    swap_info="$(free -h | awk '/^Swap:/{print $3 "/" $2}')"
-  else
-    swap_info="-"
-  fi
+  disk_info="$(df_root_line -h | awk '{print $3 "/" $2 " (" $5 ")"}')"
+  swap_info="$(get_swap_compact)"
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     user_tag="${C_GREEN}root${C_RESET}"
   else
