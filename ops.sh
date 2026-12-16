@@ -6,7 +6,7 @@
 
 set -u
 
-OPS_VERSION="1.4.0"
+OPS_VERSION="1.4.1"
 OPS_REPO_RAW_URL="https://raw.githubusercontent.com/realLeoKnox/VPS-Ops/main/ops.sh"
 OPS_SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 
@@ -47,21 +47,21 @@ init_tty() {
 }
 
 read_prompt() {
-  local __var="$1" __prompt="$2" __default="${3-}" val=""
+  local __var="$1" __prompt="$2" __default="${3-}" __ops_val=""
   if [[ -n "$__default" ]]; then
-    IFS= read -r -u "$TTY_FD" -p "${__prompt} [${__default}]: " val || return 1
-    printf -v "$__var" '%s' "${val:-$__default}"
+    IFS= read -r -u "$TTY_FD" -p "${__prompt} [${__default}]: " __ops_val || return 1
+    printf -v "$__var" '%s' "${__ops_val:-$__default}"
   else
-    IFS= read -r -u "$TTY_FD" -p "${__prompt}: " val || return 1
-    printf -v "$__var" '%s' "$val"
+    IFS= read -r -u "$TTY_FD" -p "${__prompt}: " __ops_val || return 1
+    printf -v "$__var" '%s' "$__ops_val"
   fi
 }
 
 read_secret() {
-  local __var="$1" __prompt="$2" val=""
-  IFS= read -r -s -u "$TTY_FD" -p "${__prompt}: " val || return 1
+  local __var="$1" __prompt="$2" __ops_val=""
+  IFS= read -r -s -u "$TTY_FD" -p "${__prompt}: " __ops_val || return 1
   printf '\n'
-  printf -v "$__var" '%s' "$val"
+  printf -v "$__var" '%s' "$__ops_val"
 }
 
 confirm_yn() {
@@ -3629,7 +3629,8 @@ WantedBy=multi-user.target
 EOF
       chmod 644 "$UNIT_FILE"
       systemctl daemon-reload
-      systemctl enable --now cloudflared
+      systemctl enable cloudflared
+      systemctl restart cloudflared
       sleep 2
       if systemctl is-active --quiet cloudflared; then
         ok "cloudflared systemd 服务已启动并设为开机自启！"
@@ -3682,16 +3683,16 @@ EOF
 
   cf_pick_transport() {
     local __proto_var="$1" __ip_var="$2"
-    local p_choice i_choice proto="auto" edge_ip="auto"
+    local __p_choice __i_choice __p_val="auto" __i_val="auto"
     printf '\n选择隧道传输协议：\n'
     echo "  1) auto  （默认，自动协商 QUIC / HTTP2）"
     echo "  2) http2 （仅 TCP/HTTP2，UDP 7844 被限速或阻断的机器推荐）"
     echo "  3) quic  （强制 UDP/QUIC）"
-    read_prompt p_choice "选择 [1-3]" "1" || return 1
-    case "$p_choice" in
-      1) proto="auto" ;;
-      2) proto="http2" ;;
-      3) proto="quic" ;;
+    read_prompt __p_choice "选择 [1-3]" "1" || return 1
+    case "$__p_choice" in
+      1) __p_val="auto" ;;
+      2) __p_val="http2" ;;
+      3) __p_val="quic" ;;
       *) err "无效选项"; return 1 ;;
     esac
 
@@ -3699,16 +3700,16 @@ EOF
     echo "  1) auto（自动）"
     echo "  2) 4   （仅 IPv4）"
     echo "  3) 6   （仅 IPv6，纯 IPv6 VPS 推荐）"
-    read_prompt i_choice "选择 [1-3]" "1" || return 1
-    case "$i_choice" in
-      1) edge_ip="auto" ;;
-      2) edge_ip="4" ;;
-      3) edge_ip="6" ;;
+    read_prompt __i_choice "选择 [1-3]" "1" || return 1
+    case "$__i_choice" in
+      1) __i_val="auto" ;;
+      2) __i_val="4" ;;
+      3) __i_val="6" ;;
       *) err "无效选项"; return 1 ;;
     esac
 
-    printf -v "$__proto_var" '%s' "$proto"
-    printf -v "$__ip_var" '%s' "$edge_ip"
+    printf -v "$__proto_var" '%s' "$__p_val"
+    printf -v "$__ip_var" '%s' "$__i_val"
   }
 
   cf_show_status() {

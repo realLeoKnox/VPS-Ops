@@ -119,10 +119,10 @@ assert_fail "sync_hosts removes old hostname"       grep -q "old-vps" "$HOSTS_TM
 echo
 echo "=== 3. CLI 调度、管道与 SpeedTest 临时模式检查 ==="
 ver_out="$(bash "$OPS_SH" --version)"
-assert_eq "CLI --version" "ops.sh v1.4.0" "$ver_out"
+assert_eq "CLI --version" "ops.sh v1.4.1" "$ver_out"
 
 pipe_ver="$(cat "$OPS_SH" | bash -s -- --version)"
-assert_eq "Piped bash -s -- --version" "ops.sh v1.4.0" "$pipe_ver"
+assert_eq "Piped bash -s -- --version" "ops.sh v1.4.1" "$pipe_ver"
 
 help_out="$(bash "$OPS_SH" --help)"
 assert_ok "CLI --help contains swap" grep -q "swap" <<< "$help_out"
@@ -304,6 +304,7 @@ assert_fail "extract_cf_tunnel_token rejects spaces" extract_cf_tunnel_token "in
 
 tunnel_menu="$(printf '0\n' | OPS_USE_STDIN=1 bash "$OPS_SH" tunnel)"
 assert_ok "tunnel CLI renders menu and exits on 0" grep -q "Cloudflare Tunnel" <<< "$tunnel_menu"
+assert_fail "cf_pick_transport does not shadow caller proto/edge_ip" grep -q 'local p_choice i_choice proto=' "$OPS_SH"
 
 echo
 echo "=== 8. 非 root 拦截与 errexit 隔离检查 ==="
