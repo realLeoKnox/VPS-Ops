@@ -119,10 +119,10 @@ assert_fail "sync_hosts removes old hostname"       grep -q "old-vps" "$HOSTS_TM
 echo
 echo "=== 3. CLI 调度、管道与 SpeedTest 临时模式检查 ==="
 ver_out="$(bash "$OPS_SH" --version)"
-assert_eq "CLI --version" "ops.sh v1.3.0" "$ver_out"
+assert_eq "CLI --version" "ops.sh v1.4.0" "$ver_out"
 
 pipe_ver="$(cat "$OPS_SH" | bash -s -- --version)"
-assert_eq "Piped bash -s -- --version" "ops.sh v1.3.0" "$pipe_ver"
+assert_eq "Piped bash -s -- --version" "ops.sh v1.4.0" "$pipe_ver"
 
 help_out="$(bash "$OPS_SH" --help)"
 assert_ok "CLI --help contains swap" grep -q "swap" <<< "$help_out"
@@ -289,7 +289,24 @@ ALPINE_LOG="$(printf 'Dec  1 11:30:12 alpine auth.info sshd[456]: Accepted publi
 assert_ok "render_ssh_log_report parses Alpine messages format" grep -q "203.0.113.5" <<< "$ALPINE_LOG"
 
 echo
-echo "=== 7. 非 root 拦截与 errexit 隔离检查 ==="
+echo "=== 7. Cloudflare Tunnel 模块单元测试 ==="
+SAMPLE_TOKEN="eyJhIjoiMTIzNDU2Nzg5MDEyMzQ1Njc4OTAiLCJ0IjoiYWJjZGVmZ2gtaWprbCIsInMiOiJ0ZXN0c2VjcmV0In0="
+assert_eq "extract_cf_tunnel_token raw" "$SAMPLE_TOKEN" \
+  "$(extract_cf_tunnel_token "$SAMPLE_TOKEN")"
+assert_eq "extract_cf_tunnel_token from service install cmd" "$SAMPLE_TOKEN" \
+  "$(extract_cf_tunnel_token "sudo cloudflared service install ${SAMPLE_TOKEN}")"
+assert_eq "extract_cf_tunnel_token from --token cmd" "$SAMPLE_TOKEN" \
+  "$(extract_cf_tunnel_token "cloudflared tunnel run --token ${SAMPLE_TOKEN}")"
+assert_eq "extract_cf_tunnel_token from --token= quoted" "$SAMPLE_TOKEN" \
+  "$(extract_cf_tunnel_token "cloudflared tunnel run --token='${SAMPLE_TOKEN}'")"
+assert_fail "extract_cf_tunnel_token rejects short/invalid" extract_cf_tunnel_token "too-short"
+assert_fail "extract_cf_tunnel_token rejects spaces" extract_cf_tunnel_token "invalid token with spaces"
+
+tunnel_menu="$(printf '0\n' | OPS_USE_STDIN=1 bash "$OPS_SH" tunnel)"
+assert_ok "tunnel CLI renders menu and exits on 0" grep -q "Cloudflare Tunnel" <<< "$tunnel_menu"
+
+echo
+echo "=== 8. 非 root 拦截与 errexit 隔离检查 ==="
 if [[ "$(id -u)" -ne 0 ]]; then
   bbr_out="$(OPS_USE_STDIN=1 bash "$OPS_SH" bbr 2>&1 || true)"
   assert_ok   "non-root bbr shows root error" grep -q "需要 root 权限" <<< "$bbr_out"

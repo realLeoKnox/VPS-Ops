@@ -6,7 +6,7 @@
 
 set -u
 
-OPS_VERSION="1.3.0"
+OPS_VERSION="1.4.0"
 OPS_REPO_RAW_URL="https://raw.githubusercontent.com/realLeoKnox/VPS-Ops/main/ops.sh"
 OPS_SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 
@@ -2525,11 +2525,11 @@ mod_status() {
 
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     printf '\n%s[相关 systemd 服务]%s\n' "$C_CYAN" "$C_RESET"
-    systemctl list-units --all 'gost-*.service' 'cf-ddns.timer' 'docker.service' --no-pager 2>/dev/null || true
+    systemctl list-units --all 'gost-*.service' 'cf-ddns.timer' 'cloudflared.service' 'docker.service' --no-pager 2>/dev/null || true
   elif command -v rc-service >/dev/null 2>&1; then
     printf '\n%s[相关 OpenRC 服务]%s\n' "$C_CYAN" "$C_RESET"
     local svc
-    for svc in sshd docker crond; do
+    for svc in sshd docker crond cloudflared; do
       [[ -x "/etc/init.d/${svc}" ]] && rc-service "$svc" status 2>/dev/null || true
     done
   fi
@@ -3473,6 +3473,411 @@ mod_ssh_logs() {
   esac
 }
 
+# 从用户输入中提取 Cloudflare Tunnel Token（支持直接粘贴 Token 或整条 cloudflared 安装/运行命令）
+extract_cf_tunnel_token() {
+  local raw="$1"
+  # 去掉换行与首尾空白
+  raw="$(printf '%s' "$raw" | tr '\r\n' '  ' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  [[ -n "$raw" ]] || return 1
+
+  local candidate=""
+  if [[ "$raw" =~ --token[[:space:]=]+[\'\"]?([A-Za-z0-9_=-]{32,})[\'\"]? ]]; then
+    candidate="${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ service[[:space:]]+install[[:space:]]+[\'\"]?([A-Za-z0-9_=-]{32,})[\'\"]? ]]; then
+    candidate="${BASH_REMATCH[1]}"
+  else
+    candidate="${raw#\'}"
+    candidate="${candidate%\'}"
+    candidate="${candidate#\"}"
+    candidate="${candidate%\"}"
+  fi
+
+  if [[ "$candidate" =~ ^[A-Za-z0-9_=-]{32,}$ ]]; then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  return 1
+}
+
+# ==============================================================================
+# 模块 16：Cloudflare Tunnel（cloudflared）安装与管理（支持 systemd / OpenRC）
+# ==============================================================================
+mod_cf_tunnel() {
+  local BIN_PATH="/usr/local/bin/cloudflared"
+  local CONF_DIR="/etc/cloudflared"
+  local ENV_FILE="${CONF_DIR}/token.env"
+  local UNIT_FILE="/etc/systemd/system/cloudflared.service"
+  local OPENRC_FILE="/etc/init.d/cloudflared"
+  local OPENRC_LOG="/var/log/cloudflared.log"
+
+  cf_has_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+  }
+
+  cf_has_openrc() {
+    command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1
+  }
+
+  cf_detect_bin() {
+    if [[ -x "$BIN_PATH" ]]; then
+      echo "$BIN_PATH"
+    elif command -v cloudflared >/dev/null 2>&1; then
+      command -v cloudflared
+    else
+      return 1
+    fi
+  }
+
+  cf_install_binary() {
+    local force="${1:-0}"
+    local existing=""
+    if existing="$(cf_detect_bin)" && (( force == 0 )); then
+      ok "已检测到 cloudflared: $("$existing" --version 2>/dev/null | head -n 1 || echo "$existing")"
+      BIN_PATH="$existing"
+      return 0
+    fi
+
+    require_root || return 1
+    require_cmds curl install mktemp || return 1
+
+    local arch_tag
+    case "$(uname -m)" in
+      x86_64|amd64)  arch_tag="amd64" ;;
+      aarch64|arm64) arch_tag="arm64" ;;
+      armv7l|armv6l) arch_tag="arm" ;;
+      i386|i686)     arch_tag="386" ;;
+      *) err "暂不支持的 CPU 架构: $(uname -m)"; return 1 ;;
+    esac
+
+    local url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch_tag}"
+    local tmp_bin
+    tmp_bin="$(mktemp)"
+    trap 'rm -f -- "${tmp_bin:-}"' RETURN
+
+    step "下载 cloudflared-linux-${arch_tag}..."
+    if ! curl -fLsS --retry 3 --connect-timeout 15 --max-time 120 "$url" -o "$tmp_bin"; then
+      err "下载 cloudflared 失败：${url}"
+      return 1
+    fi
+    chmod 0755 "$tmp_bin"
+
+    if ! "$tmp_bin" --version >/dev/null 2>&1; then
+      err "下载的 cloudflared 二进制无法在当前系统执行，已中止安装。"
+      return 1
+    fi
+
+    local was_running=0
+    if cf_has_systemd && systemctl is-active --quiet cloudflared 2>/dev/null; then
+      was_running=1
+      systemctl stop cloudflared || true
+    elif cf_has_openrc && [[ -x "$OPENRC_FILE" ]] && rc-service cloudflared status >/dev/null 2>&1; then
+      was_running=1
+      rc-service cloudflared stop || true
+    fi
+
+    install -m 0755 "$tmp_bin" /usr/local/bin/cloudflared
+    BIN_PATH="/usr/local/bin/cloudflared"
+    ok "cloudflared 已安装：$("$BIN_PATH" --version 2>/dev/null | head -n 1)"
+
+    if (( was_running == 1 )); then
+      step "恢复运行 cloudflared 服务..."
+      if cf_has_systemd; then
+        systemctl start cloudflared || warn "重启 cloudflared 失败，请手动检查"
+      elif cf_has_openrc; then
+        rc-service cloudflared start || warn "重启 cloudflared 失败，请手动检查"
+      fi
+    fi
+  }
+
+  cf_write_env_file() {
+    local token="$1" proto="$2" edge_ip="$3"
+    install -d -m 0700 "$CONF_DIR"
+    {
+      printf '# Managed by ops.sh (mode 600, do not expose)\n'
+      printf 'TUNNEL_TOKEN=%s\n' "$token"
+      printf 'TUNNEL_TRANSPORT_PROTOCOL=%s\n' "$proto"
+      printf 'TUNNEL_EDGE_IP_VERSION=%s\n' "$edge_ip"
+    } > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+  }
+
+  cf_install_service() {
+    local proto="$1" edge_ip="$2"
+    local extra_args=""
+    [[ "$proto" != "auto" ]] && extra_args+=" --protocol ${proto}"
+    [[ "$edge_ip" != "auto" ]] && extra_args+=" --edge-ip-version ${edge_ip}"
+
+    if cf_has_systemd; then
+      step "写入 systemd 服务：${UNIT_FILE}（凭据经 EnvironmentFile 隔离，不暴露于 ps）"
+      cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=Cloudflare Tunnel (cloudflared)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${ENV_FILE}
+ExecStart=${BIN_PATH} --no-autoupdate${extra_args} tunnel run
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      chmod 644 "$UNIT_FILE"
+      systemctl daemon-reload
+      systemctl enable --now cloudflared
+      sleep 2
+      if systemctl is-active --quiet cloudflared; then
+        ok "cloudflared systemd 服务已启动并设为开机自启！"
+      else
+        warn "cloudflared 启动异常，最近日志如下："
+        journalctl -u cloudflared -n 20 --no-pager || true
+        return 1
+      fi
+    elif cf_has_openrc; then
+      step "写入 OpenRC 服务：${OPENRC_FILE}"
+      cat > "$OPENRC_FILE" <<EOF
+#!/sbin/openrc-run
+description="Cloudflare Tunnel (cloudflared)"
+command="${BIN_PATH}"
+command_args="--no-autoupdate${extra_args} tunnel run"
+command_background="yes"
+pidfile="/run/cloudflared.pid"
+output_log="${OPENRC_LOG}"
+error_log="${OPENRC_LOG}"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    if [ -r "${ENV_FILE}" ]; then
+        set -a
+        . "${ENV_FILE}"
+        set +a
+    fi
+}
+EOF
+      chmod 755 "$OPENRC_FILE"
+      rc-update add cloudflared default >/dev/null 2>&1 || true
+      rc-service cloudflared restart
+      sleep 2
+      if rc-service cloudflared status >/dev/null 2>&1; then
+        ok "cloudflared OpenRC 服务已启动并设为开机自启（日志：${OPENRC_LOG}）！"
+      else
+        warn "cloudflared 启动异常，最近日志如下："
+        tail -n 20 "$OPENRC_LOG" 2>/dev/null || true
+        return 1
+      fi
+    else
+      warn "未检测到 systemd 或 OpenRC，已保存凭据到 ${ENV_FILE}，请手动以后台方式运行："
+      echo "  set -a; . ${ENV_FILE}; set +a; ${BIN_PATH} --no-autoupdate${extra_args} tunnel run"
+    fi
+  }
+
+  cf_pick_transport() {
+    local __proto_var="$1" __ip_var="$2"
+    local p_choice i_choice proto="auto" edge_ip="auto"
+    printf '\n选择隧道传输协议：\n'
+    echo "  1) auto  （默认，自动协商 QUIC / HTTP2）"
+    echo "  2) http2 （仅 TCP/HTTP2，UDP 7844 被限速或阻断的机器推荐）"
+    echo "  3) quic  （强制 UDP/QUIC）"
+    read_prompt p_choice "选择 [1-3]" "1" || return 1
+    case "$p_choice" in
+      1) proto="auto" ;;
+      2) proto="http2" ;;
+      3) proto="quic" ;;
+      *) err "无效选项"; return 1 ;;
+    esac
+
+    printf '\n选择连接 Cloudflare 边缘节点的 IP 协议栈：\n'
+    echo "  1) auto（自动）"
+    echo "  2) 4   （仅 IPv4）"
+    echo "  3) 6   （仅 IPv6，纯 IPv6 VPS 推荐）"
+    read_prompt i_choice "选择 [1-3]" "1" || return 1
+    case "$i_choice" in
+      1) edge_ip="auto" ;;
+      2) edge_ip="4" ;;
+      3) edge_ip="6" ;;
+      *) err "无效选项"; return 1 ;;
+    esac
+
+    printf -v "$__proto_var" '%s' "$proto"
+    printf -v "$__ip_var" '%s' "$edge_ip"
+  }
+
+  cf_show_status() {
+    local bin_cur="未安装" svc_state="未配置"
+    if bin_cur="$(cf_detect_bin 2>/dev/null)"; then
+      bin_cur="$("$bin_cur" --version 2>/dev/null | head -n 1 || echo "$bin_cur")"
+    else
+      bin_cur="未安装"
+    fi
+    if cf_has_systemd && systemctl list-unit-files cloudflared.service --no-legend 2>/dev/null | grep -q '^cloudflared\.service'; then
+      svc_state="systemd ($(systemctl is-active cloudflared 2>/dev/null || echo unknown))"
+    elif cf_has_openrc && [[ -x "$OPENRC_FILE" ]]; then
+      rc-service cloudflared status >/dev/null 2>&1 && svc_state="OpenRC (running)" || svc_state="OpenRC (stopped)"
+    fi
+    printf '%s当前状态：二进制 %s | 服务 %s%s\n' "$C_DIM" "$bin_cur" "$svc_state" "$C_RESET"
+  }
+
+  printf '\n%s=== Cloudflare Tunnel (cloudflared) 管理 ===%s\n' "$C_BOLD" "$C_RESET"
+  cf_show_status
+  printf '\n'
+  echo "1) 安装/配置永久隧道（Zero Trust Dashboard Token 模式，推荐）"
+  echo "2) 临时内网穿透（Quick Tunnel / trycloudflare.com，免账号）"
+  echo "3) 查看隧道状态与最近日志"
+  echo "4) 修改传输协议 / IP 协议栈并重启（auto/http2/quic, IPv4/IPv6）"
+  echo "5) 启动 / 停止 / 重启隧道服务"
+  echo "6) 更新 cloudflared 到最新版"
+  echo "7) 卸载隧道服务并清理配置"
+  echo "0) 返回"
+
+  local op
+  read_prompt op "请选择操作" "1" || return 1
+
+  case "$op" in
+    1)
+      require_root || return 1
+      cf_install_binary 0 || return 1
+      printf '\n'
+      echo "在 Cloudflare Zero Trust -> Networks -> Tunnels 创建隧道后，"
+      echo "可直接粘贴 Token（eyJ...），也可直接粘贴整条 cloudflared service install ... 命令。"
+      local raw_token token proto edge_ip
+      read_secret raw_token "请粘贴 Tunnel Token 或安装命令（隐藏输入）" || return 1
+      if ! token="$(extract_cf_tunnel_token "$raw_token")"; then
+        err "无法识别有效的 Cloudflare Tunnel Token（请确认已完整复制）。"
+        return 1
+      fi
+      raw_token=""
+
+      cf_pick_transport proto edge_ip || return 1
+      cf_write_env_file "$token" "$proto" "$edge_ip"
+      token=""
+      cf_install_service "$proto" "$edge_ip" || return 1
+      echo
+      msg "提示：公网域名路由（Public Hostname）请在 Cloudflare Zero Trust 控制台直接配置，无需重启本机服务。"
+      ;;
+
+    2)
+      local bin_run=""
+      if ! bin_run="$(cf_detect_bin 2>/dev/null)"; then
+        msg "尚未安装 cloudflared，正在安装..."
+        cf_install_binary 0 || return 1
+        bin_run="$BIN_PATH"
+      fi
+      local target_url q_proto="auto" q_choice
+      read_prompt target_url "本地目标地址（如 http://127.0.0.1:8080）" "http://127.0.0.1:8080" || return 1
+      [[ "$target_url" =~ ^https?://[^[:space:]]+$ ]] || { err "目标地址需以 http:// 或 https:// 开头"; return 1; }
+      printf '协议：1) auto  2) http2  3) quic\n'
+      read_prompt q_choice "选择 [1-3]" "1" || return 1
+      case "$q_choice" in
+        1) q_proto="auto" ;;
+        2) q_proto="http2" ;;
+        3) q_proto="quic" ;;
+        *) err "无效选项"; return 1 ;;
+      esac
+      msg "正在启动临时隧道（生成 *.trycloudflare.com 域名，按 Ctrl+C 停止并返回）..."
+      local q_args=(--no-autoupdate tunnel --url "$target_url")
+      [[ "$q_proto" != "auto" ]] && q_args=(--no-autoupdate --protocol "$q_proto" tunnel --url "$target_url")
+      (
+        trap 'exit 0' INT
+        "$bin_run" "${q_args[@]}"
+      ) || true
+      ;;
+
+    3)
+      if cf_has_systemd; then
+        systemctl --no-pager status cloudflared 2>/dev/null \
+          | sed -E 's#(--token[[:space:]=]+)[^[:space:]]+#\1***#g' || true
+        printf '\n%s[最近 25 条日志]%s\n' "$C_CYAN" "$C_RESET"
+        journalctl -u cloudflared -n 25 --no-pager 2>/dev/null || true
+      elif cf_has_openrc; then
+        [[ -x "$OPENRC_FILE" ]] && rc-service cloudflared status || echo "OpenRC 服务未安装"
+        printf '\n%s[%s 最近 25 行]%s\n' "$C_CYAN" "$OPENRC_LOG" "$C_RESET"
+        tail -n 25 "$OPENRC_LOG" 2>/dev/null || echo "（暂无日志）"
+      else
+        warn "未检测到 systemd 或 OpenRC，当前进程："
+        pgrep -a cloudflared 2>/dev/null | sed -E 's#(--token[[:space:]=]+)[^[:space:]]+#\1***#g' || echo "（未运行）"
+      fi
+      ;;
+
+    4)
+      require_root || return 1
+      [[ -f "$ENV_FILE" ]] || { err "未找到 ${ENV_FILE}，请先使用选项 1 配置永久隧道。"; return 1; }
+      local cur_bin
+      cur_bin="$(cf_detect_bin)" || { err "未找到 cloudflared 二进制"; return 1; }
+      BIN_PATH="$cur_bin"
+      local TUNNEL_TOKEN="" TUNNEL_TRANSPORT_PROTOCOL="auto" TUNNEL_EDGE_IP_VERSION="auto"
+      # shellcheck disable=SC1090
+      source "$ENV_FILE"
+      [[ -n "$TUNNEL_TOKEN" ]] || { err "${ENV_FILE} 中缺少 TUNNEL_TOKEN"; return 1; }
+      echo "当前设置：协议=${TUNNEL_TRANSPORT_PROTOCOL:-auto}，边缘 IP=${TUNNEL_EDGE_IP_VERSION:-auto}"
+      local new_proto new_ip
+      cf_pick_transport new_proto new_ip || return 1
+      cf_write_env_file "$TUNNEL_TOKEN" "$new_proto" "$new_ip"
+      TUNNEL_TOKEN=""
+      cf_install_service "$new_proto" "$new_ip"
+      ;;
+
+    5)
+      require_root || return 1
+      echo "1) 启动  2) 停止  3) 重启  0) 返回"
+      local act
+      read_prompt act "选择 [0-3]" "3" || return 1
+      local cmd=""
+      case "$act" in
+        1) cmd="start" ;;
+        2) cmd="stop" ;;
+        3) cmd="restart" ;;
+        0) return 0 ;;
+        *) err "无效选择"; return 1 ;;
+      esac
+      if cf_has_systemd; then
+        systemctl "$cmd" cloudflared && ok "已执行 systemctl ${cmd} cloudflared"
+      elif cf_has_openrc; then
+        rc-service cloudflared "$cmd" && ok "已执行 rc-service cloudflared ${cmd}"
+      else
+        err "未检测到 systemd 或 OpenRC"
+        return 1
+      fi
+      ;;
+
+    6)
+      require_root || return 1
+      cf_install_binary 1
+      ;;
+
+    7)
+      require_root || return 1
+      confirm_yn "确认停止并卸载 cloudflared 服务与凭据配置？" N || { msg "已取消"; return 0; }
+      if cf_has_systemd; then
+        systemctl stop cloudflared >/dev/null 2>&1 || true
+        systemctl disable cloudflared >/dev/null 2>&1 || true
+        rm -f "$UNIT_FILE" /etc/systemd/system/cloudflared-update.service /etc/systemd/system/cloudflared-update.timer
+        systemctl daemon-reload
+      elif cf_has_openrc; then
+        rc-service cloudflared stop >/dev/null 2>&1 || true
+        rc-update del cloudflared default >/dev/null 2>&1 || true
+        rm -f "$OPENRC_FILE"
+      fi
+      rm -f "$ENV_FILE"
+      if confirm_yn "是否同时删除 /usr/local/bin/cloudflared 二进制文件？" N; then
+        rm -f /usr/local/bin/cloudflared
+      fi
+      ok "Cloudflare Tunnel 服务与凭据已清理。"
+      ;;
+
+    0) msg "返回主菜单" ;;
+    *) err "无效选择"; return 1 ;;
+  esac
+}
+
 # ==============================================================================
 # 主菜单与 CLI 调度
 # ==============================================================================
@@ -3505,7 +3910,7 @@ print_banner() {
   [网络与代理]
    5) SpeedTest 测速（可即用即删） 6) 快速 GOST 代理管理 (SOCKS5/HTTP)
    8) Cloudflare DDNS 管理         9) 终端代理引导式配置 (v3.1)
-  11) NodeQuality 测试
+  11) NodeQuality 测试            16) Cloudflare Tunnel (CF 隧道)
 
   [容器与工具]
   10) 安装 Docker             13) 安装/更新全局命令 (ops)
@@ -3544,6 +3949,7 @@ VPS 运维工具箱 v${OPS_VERSION}
   install-self  安装/更新脚本到 /usr/local/bin/ops（别名: update）
   ssh           SSH 安全配置（改端口/改密码/密钥登录/防锁死）
   sshlog        查询 SSH 登录日志（美化输出/统计/实时跟踪）
+  tunnel        Cloudflare Tunnel (cloudflared) 安装与管理（别名: cf-tunnel）
   -h, --help    显示本帮助
   -v, --version 显示版本号
 EOF
@@ -3566,6 +3972,7 @@ dispatch_subcommand() {
     13|install-self|update) run_module_isolated mod_install_self ;;
     14|ssh|ssh-config) run_module_isolated mod_ssh_config ;;
     15|sshlog|ssh-logs) run_module_isolated mod_ssh_logs ;;
+    16|tunnel|cf-tunnel|cloudflared) run_module_isolated mod_cf_tunnel ;;
     -h|--help|help) usage ;;
     -v|--version)  echo "ops.sh v${OPS_VERSION}" ;;
     *)
@@ -3586,7 +3993,7 @@ interactive_loop() {
         msg "已退出运维工具箱。"
         break
         ;;
-      1|2|3|4|5|6|7|8|9|10|11|12|13|14|15)
+      1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16)
         dispatch_subcommand "$choice"
         rc=$?
         if (( rc != 0 )); then
