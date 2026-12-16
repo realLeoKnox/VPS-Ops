@@ -6,7 +6,7 @@
 
 set -u
 
-OPS_VERSION="1.4.1"
+OPS_VERSION="1.5.0"
 OPS_REPO_RAW_URL="https://raw.githubusercontent.com/realLeoKnox/VPS-Ops/main/ops.sh"
 OPS_SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 
@@ -3499,6 +3499,23 @@ extract_cf_tunnel_token() {
   return 1
 }
 
+# 生成默认隧道名（基于当前短主机名，规范化为合法隧道名）
+default_cf_tunnel_name() {
+  local h
+  h="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+  h="$(printf '%s' "$h" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+  if [[ -z "$h" || "$h" == "localhost" ]]; then
+    printf 'vps-tunnel'
+  else
+    printf '%s' "$h"
+  fi
+}
+
+# 兼容解析 POST /cfd_tunnel（.result.token）与 GET /cfd_tunnel/{id}/token（.result 字符串）
+parse_cf_tunnel_token_json() {
+  jq -r 'if .success == true then (if (.result | type) == "string" then .result else (.result.token // empty) end) else empty end'
+}
+
 # ==============================================================================
 # 模块 16：Cloudflare Tunnel（cloudflared）安装与管理（支持 systemd / OpenRC）
 # ==============================================================================
@@ -3590,15 +3607,181 @@ mod_cf_tunnel() {
   }
 
   cf_write_env_file() {
-    local token="$1" proto="$2" edge_ip="$3"
+    local token="$1" proto="$2" edge_ip="$3" tname="${4:-}" tid="${5:-}"
     install -d -m 0700 "$CONF_DIR"
     {
       printf '# Managed by ops.sh (mode 600, do not expose)\n'
+      [[ -n "$tname" ]] && printf '# TUNNEL_NAME=%s\n' "$tname"
+      [[ -n "$tid" ]] && printf '# TUNNEL_ID=%s\n' "$tid"
       printf 'TUNNEL_TOKEN=%s\n' "$token"
       printf 'TUNNEL_TRANSPORT_PROTOCOL=%s\n' "$proto"
       printf 'TUNNEL_EDGE_IP_VERSION=%s\n' "$edge_ip"
     } > "$ENV_FILE"
     chmod 600 "$ENV_FILE"
+  }
+
+  cf_ensure_jq() {
+    if command -v jq >/dev/null 2>&1; then
+      return 0
+    fi
+    step "安装依赖 jq..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update && apt-get install -y jq
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y jq
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y jq
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache jq
+    else
+      err "未检测到 jq 且无法识别包管理器，请手动安装 jq。"
+      return 1
+    fi
+  }
+
+  # 通过 curl -K - 从 stdin 传递 Bearer Token，防止 API 令牌出现在 ps 命令行
+  cf_api_call() {
+    local api_token="$1" method="$2" endpoint="$3" data="${4:-}"
+    local escaped="${api_token//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    if [[ -n "$data" ]]; then
+      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$escaped" \
+        | curl -sS --connect-timeout 10 --max-time 25 -K - -X "$method" \
+            "https://api.cloudflare.com/client/v4${endpoint}" --data "$data"
+    else
+      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$escaped" \
+        | curl -sS --connect-timeout 10 --max-time 25 -K - -X "$method" \
+            "https://api.cloudflare.com/client/v4${endpoint}"
+    fi
+  }
+
+  cf_api_provision_tunnel() {
+    local __tok_var="$1" __name_var="$2" __id_var="$3"
+    require_cmds curl || return 1
+    cf_ensure_jq || return 1
+
+    printf '\n'
+    echo "API 令牌所需最小权限：帐户 -> Cloudflare Tunnel -> 编辑（以及 帐户设置 -> 读取 用于自动获取 Account ID）。"
+    echo "注：本脚本仅在本次创建/获取隧道时使用 API 令牌，不会将 API 令牌保存到磁盘。"
+    local __api_tok="" __resp=""
+    while true; do
+      read_secret __api_tok "请输入 Cloudflare API 令牌（隐藏输入）" || return 1
+      [[ -n "$__api_tok" ]] || { warn "API 令牌不能为空"; continue; }
+      step "验证 Cloudflare API 令牌..."
+      if __resp="$(cf_api_call "$__api_tok" GET "/user/tokens/verify")" \
+        && [[ "$(printf '%s' "$__resp" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
+        ok "Cloudflare API 令牌验证通过"
+        break
+      fi
+      err "API 令牌验证失败：$(printf '%s' "$__resp" | jq -r '.errors[0].message // "请检查网络或令牌是否正确"' 2>/dev/null || echo '请求失败')"
+      confirm_yn "是否重新输入 API 令牌？" Y || return 1
+    done
+
+    # 1. 自动读取账户列表并选择 Account ID
+    step "读取 Cloudflare 账户列表..."
+    local __acc_id="" __acc_name="" __acc_ids=() __acc_names=() __aid __aname
+    __resp="$(cf_api_call "$__api_tok" GET "/accounts?per_page=50" || true)"
+    if [[ "$(printf '%s' "$__resp" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
+      while IFS=$'\t' read -r __aid __aname; do
+        [[ -n "$__aid" ]] || continue
+        __acc_ids+=("$__aid")
+        __acc_names+=("${__aname:-$__aid}")
+      done < <(printf '%s' "$__resp" | jq -r '.result[] | "\(.id)\t\(.name)"')
+    fi
+
+    if (( ${#__acc_ids[@]} == 1 )); then
+      __acc_id="${__acc_ids[0]}"
+      __acc_name="${__acc_names[0]}"
+      ok "自动选中账户：${__acc_name} (${__acc_id})"
+    elif (( ${#__acc_ids[@]} > 1 )); then
+      echo
+      echo "检测到多个 Cloudflare 账户："
+      local __i __pick
+      for __i in "${!__acc_ids[@]}"; do
+        printf '  %d) %s (%s)\n' "$((__i + 1))" "${__acc_names[$__i]}" "${__acc_ids[$__i]}"
+      done
+      echo "  0) 手动输入 Account ID"
+      read_prompt __pick "请选择账户" "1" || return 1
+      if [[ "$__pick" =~ ^[0-9]+$ ]] && (( __pick >= 1 && __pick <= ${#__acc_ids[@]} )); then
+        __acc_id="${__acc_ids[$((__pick - 1))]}"
+        __acc_name="${__acc_names[$((__pick - 1))]}"
+        ok "已选择账户：${__acc_name} (${__acc_id})"
+      fi
+    else
+      warn "未能自动读取账户列表（可能缺少 Account Settings: Read 权限），请手动输入 Account ID。"
+    fi
+
+    if [[ -z "$__acc_id" ]]; then
+      read_prompt __acc_id "请输入 Cloudflare Account ID（32 位十六进制）" "" || return 1
+      [[ "$__acc_id" =~ ^[0-9a-fA-F]{32}$ ]] || { err "Account ID 格式不合法"; return 1; }
+    fi
+
+    # 2. 拉取现有未删除隧道，默认以当前主机名作为隧道名
+    local __tunnels_json=""
+    __tunnels_json="$(cf_api_call "$__api_tok" GET "/accounts/${__acc_id}/cfd_tunnel?is_deleted=false&per_page=50" || true)"
+
+    local __def_tname __tname="" __tid="" __ttok=""
+    __def_tname="$(default_cf_tunnel_name)"
+
+    while true; do
+      printf '\n'
+      read_prompt __tname "请输入隧道名称（默认当前主机名）" "$__def_tname" || return 1
+      __tname="$(printf '%s' "$__tname" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+      [[ -n "$__tname" ]] || { warn "隧道名称不能为空"; continue; }
+
+      # 检查是否已存在同名隧道
+      local __exist_id="" __exist_status=""
+      if [[ "$(printf '%s' "$__tunnels_json" | jq -r '.success // false' 2>/dev/null)" == "true" ]]; then
+        __exist_id="$(printf '%s' "$__tunnels_json" | jq -r --arg n "$__tname" '.result[] | select(.name == $n) | .id' | head -n 1)"
+        __exist_status="$(printf '%s' "$__tunnels_json" | jq -r --arg n "$__tname" '.result[] | select(.name == $n) | .status // "unknown"' | head -n 1)"
+      fi
+
+      if [[ -n "$__exist_id" ]]; then
+        warn "检测到同名隧道已存在：${__tname} (ID: ${__exist_id}, 状态: ${__exist_status})"
+        if confirm_yn "是否直接复用该隧道（通过 API 获取其运行 Token）？选 N 将重输新名称" Y; then
+          step "通过 API 获取隧道 ${__tname} 的运行 Token..."
+          __resp="$(cf_api_call "$__api_tok" GET "/accounts/${__acc_id}/cfd_tunnel/${__exist_id}/token" || true)"
+          __ttok="$(printf '%s' "$__resp" | parse_cf_tunnel_token_json 2>/dev/null || true)"
+          if [[ -z "$__ttok" ]]; then
+            err "获取隧道 Token 失败：$(printf '%s' "$__resp" | jq -r '.errors[0].message // "权限不足或接口异常"' 2>/dev/null || echo '请求失败')"
+            return 1
+          fi
+          __tid="$__exist_id"
+          ok "已获取现有隧道 Token：${__tname} (${__tid})"
+          break
+        else
+          continue
+        fi
+      fi
+
+      # 创建新的远程托管隧道（config_src: cloudflare）
+      step "通过 API 创建 Cloudflare 隧道：${__tname}..."
+      local __payload
+      __payload="$(jq -n --arg name "$__tname" '{name: $name, config_src: "cloudflare"}')"
+      __resp="$(cf_api_call "$__api_tok" POST "/accounts/${__acc_id}/cfd_tunnel" "$__payload" || true)"
+      if [[ "$(printf '%s' "$__resp" | jq -r '.success // false' 2>/dev/null)" != "true" ]]; then
+        err "创建隧道失败：$(printf '%s' "$__resp" | jq -r '.errors[0].message // "未知错误"' 2>/dev/null || echo '请求失败')"
+        return 1
+      fi
+
+      __tid="$(printf '%s' "$__resp" | jq -r '.result.id // empty')"
+      __ttok="$(printf '%s' "$__resp" | parse_cf_tunnel_token_json 2>/dev/null || true)"
+      if [[ -z "$__ttok" && -n "$__tid" ]]; then
+        __resp="$(cf_api_call "$__api_tok" GET "/accounts/${__acc_id}/cfd_tunnel/${__tid}/token" || true)"
+        __ttok="$(printf '%s' "$__resp" | parse_cf_tunnel_token_json 2>/dev/null || true)"
+      fi
+      if [[ -z "$__ttok" ]]; then
+        err "隧道已创建（ID: ${__tid:-unknown}），但未能提取运行 Token。"
+        return 1
+      fi
+      ok "隧道创建成功：${__tname} (ID: ${__tid})"
+      break
+    done
+
+    __api_tok=""
+    printf -v "$__tok_var" '%s' "$__ttok"
+    printf -v "$__name_var" '%s' "$__tname"
+    printf -v "$__id_var" '%s' "$__tid"
   }
 
   cf_install_service() {
@@ -3713,7 +3896,7 @@ EOF
   }
 
   cf_show_status() {
-    local bin_cur="未安装" svc_state="未配置"
+    local bin_cur="未安装" svc_state="未配置" tname_note=""
     if bin_cur="$(cf_detect_bin 2>/dev/null)"; then
       bin_cur="$("$bin_cur" --version 2>/dev/null | head -n 1 || echo "$bin_cur")"
     else
@@ -3724,19 +3907,25 @@ EOF
     elif cf_has_openrc && [[ -x "$OPENRC_FILE" ]]; then
       rc-service cloudflared status >/dev/null 2>&1 && svc_state="OpenRC (running)" || svc_state="OpenRC (stopped)"
     fi
-    printf '%s当前状态：二进制 %s | 服务 %s%s\n' "$C_DIM" "$bin_cur" "$svc_state" "$C_RESET"
+    if [[ -r "$ENV_FILE" ]]; then
+      local saved_name
+      saved_name="$(sed -n 's/^# TUNNEL_NAME=//p' "$ENV_FILE" | head -n 1)"
+      [[ -n "$saved_name" ]] && tname_note=" | 隧道 ${saved_name}"
+    fi
+    printf '%s当前状态：二进制 %s | 服务 %s%s%s\n' "$C_DIM" "$bin_cur" "$svc_state" "$tname_note" "$C_RESET"
   }
 
   printf '\n%s=== Cloudflare Tunnel (cloudflared) 管理 ===%s\n' "$C_BOLD" "$C_RESET"
   cf_show_status
   printf '\n'
-  echo "1) 安装/配置永久隧道（Zero Trust Dashboard Token 模式，推荐）"
-  echo "2) 临时内网穿透（Quick Tunnel / trycloudflare.com，免账号）"
-  echo "3) 查看隧道状态与最近日志"
-  echo "4) 修改传输协议 / IP 协议栈并重启（auto/http2/quic, IPv4/IPv6）"
-  echo "5) 启动 / 停止 / 重启隧道服务"
-  echo "6) 更新 cloudflared 到最新版"
-  echo "7) 卸载隧道服务并清理配置"
+  echo "1) API 令牌一键创建/复用永久隧道（推荐，默认主机名作为隧道名）"
+  echo "2) 手动粘贴 Tunnel Token 配置永久隧道"
+  echo "3) 临时内网穿透（Quick Tunnel / trycloudflare.com，免账号）"
+  echo "4) 查看隧道状态与最近日志"
+  echo "5) 修改传输协议 / IP 协议栈并重启（auto/http2/quic, IPv4/IPv6）"
+  echo "6) 启动 / 停止 / 重启隧道服务"
+  echo "7) 更新 cloudflared 到最新版"
+  echo "8) 卸载隧道服务并清理配置"
   echo "0) 返回"
 
   local op
@@ -3744,6 +3933,20 @@ EOF
 
   case "$op" in
     1)
+      require_root || return 1
+      cf_install_binary 0 || return 1
+      local token="" tname="" tid="" proto="" edge_ip=""
+      cf_api_provision_tunnel token tname tid || return 1
+      cf_pick_transport proto edge_ip || return 1
+      cf_write_env_file "$token" "$proto" "$edge_ip" "$tname" "$tid"
+      token=""
+      cf_install_service "$proto" "$edge_ip" || return 1
+      echo
+      ok "隧道已上线：名称=${tname} | ID=${tid}"
+      msg "提示：现在可以直接在 Cloudflare Zero Trust -> Networks -> Tunnels -> ${tname} 添加 Public Hostname 路由。"
+      ;;
+
+    2)
       require_root || return 1
       cf_install_binary 0 || return 1
       printf '\n'
@@ -3765,7 +3968,7 @@ EOF
       msg "提示：公网域名路由（Public Hostname）请在 Cloudflare Zero Trust 控制台直接配置，无需重启本机服务。"
       ;;
 
-    2)
+    3)
       local bin_run=""
       if ! bin_run="$(cf_detect_bin 2>/dev/null)"; then
         msg "尚未安装 cloudflared，正在安装..."
@@ -3792,7 +3995,7 @@ EOF
       ) || true
       ;;
 
-    3)
+    4)
       if cf_has_systemd; then
         systemctl --no-pager status cloudflared 2>/dev/null \
           | sed -E 's#(--token[[:space:]=]+)[^[:space:]]+#\1***#g' || true
@@ -3808,25 +4011,28 @@ EOF
       fi
       ;;
 
-    4)
+    5)
       require_root || return 1
-      [[ -f "$ENV_FILE" ]] || { err "未找到 ${ENV_FILE}，请先使用选项 1 配置永久隧道。"; return 1; }
+      [[ -f "$ENV_FILE" ]] || { err "未找到 ${ENV_FILE}，请先使用选项 1 或 2 配置永久隧道。"; return 1; }
       local cur_bin
       cur_bin="$(cf_detect_bin)" || { err "未找到 cloudflared 二进制"; return 1; }
       BIN_PATH="$cur_bin"
       local TUNNEL_TOKEN="" TUNNEL_TRANSPORT_PROTOCOL="auto" TUNNEL_EDGE_IP_VERSION="auto"
+      local saved_name saved_id
+      saved_name="$(sed -n 's/^# TUNNEL_NAME=//p' "$ENV_FILE" | head -n 1)"
+      saved_id="$(sed -n 's/^# TUNNEL_ID=//p' "$ENV_FILE" | head -n 1)"
       # shellcheck disable=SC1090
       source "$ENV_FILE"
       [[ -n "$TUNNEL_TOKEN" ]] || { err "${ENV_FILE} 中缺少 TUNNEL_TOKEN"; return 1; }
       echo "当前设置：协议=${TUNNEL_TRANSPORT_PROTOCOL:-auto}，边缘 IP=${TUNNEL_EDGE_IP_VERSION:-auto}"
       local new_proto new_ip
       cf_pick_transport new_proto new_ip || return 1
-      cf_write_env_file "$TUNNEL_TOKEN" "$new_proto" "$new_ip"
+      cf_write_env_file "$TUNNEL_TOKEN" "$new_proto" "$new_ip" "$saved_name" "$saved_id"
       TUNNEL_TOKEN=""
       cf_install_service "$new_proto" "$new_ip"
       ;;
 
-    5)
+    6)
       require_root || return 1
       echo "1) 启动  2) 停止  3) 重启  0) 返回"
       local act
@@ -3849,12 +4055,12 @@ EOF
       fi
       ;;
 
-    6)
+    7)
       require_root || return 1
       cf_install_binary 1
       ;;
 
-    7)
+    8)
       require_root || return 1
       confirm_yn "确认停止并卸载 cloudflared 服务与凭据配置？" N || { msg "已取消"; return 0; }
       if cf_has_systemd; then

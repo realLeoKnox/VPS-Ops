@@ -119,10 +119,10 @@ assert_fail "sync_hosts removes old hostname"       grep -q "old-vps" "$HOSTS_TM
 echo
 echo "=== 3. CLI 调度、管道与 SpeedTest 临时模式检查 ==="
 ver_out="$(bash "$OPS_SH" --version)"
-assert_eq "CLI --version" "ops.sh v1.4.1" "$ver_out"
+assert_eq "CLI --version" "ops.sh v1.5.0" "$ver_out"
 
 pipe_ver="$(cat "$OPS_SH" | bash -s -- --version)"
-assert_eq "Piped bash -s -- --version" "ops.sh v1.4.1" "$pipe_ver"
+assert_eq "Piped bash -s -- --version" "ops.sh v1.5.0" "$pipe_ver"
 
 help_out="$(bash "$OPS_SH" --help)"
 assert_ok "CLI --help contains swap" grep -q "swap" <<< "$help_out"
@@ -304,7 +304,59 @@ assert_fail "extract_cf_tunnel_token rejects spaces" extract_cf_tunnel_token "in
 
 tunnel_menu="$(printf '0\n' | OPS_USE_STDIN=1 bash "$OPS_SH" tunnel)"
 assert_ok "tunnel CLI renders menu and exits on 0" grep -q "Cloudflare Tunnel" <<< "$tunnel_menu"
+assert_ok "tunnel CLI shows API token auto-create option" grep -q "API 令牌一键创建/复用永久隧道" <<< "$tunnel_menu"
 assert_fail "cf_pick_transport does not shadow caller proto/edge_ip" grep -q 'local p_choice i_choice proto=' "$OPS_SH"
+
+# 验证默认隧道名与 JSON Token 解析（支持 POST 对象与 GET 字符串两种返回格式）
+assert_ok "default_cf_tunnel_name returns non-empty" test -n "$(default_cf_tunnel_name)"
+if command -v jq >/dev/null 2>&1; then
+  assert_eq "parse_cf_tunnel_token_json object" "$SAMPLE_TOKEN" \
+    "$(printf '{"success":true,"result":{"id":"tid-1","token":"%s"}}' "$SAMPLE_TOKEN" | parse_cf_tunnel_token_json)"
+  assert_eq "parse_cf_tunnel_token_json string" "$SAMPLE_TOKEN" \
+    "$(printf '{"success":true,"result":"%s"}' "$SAMPLE_TOKEN" | parse_cf_tunnel_token_json)"
+  assert_eq "parse_cf_tunnel_token_json failed empty" "" \
+    "$(printf '{"success":false,"errors":[{"message":"bad"}]}' | parse_cf_tunnel_token_json)"
+
+  # 模拟完整 cf_api_provision_tunnel：创建新隧道（默认主机名）+ 复用同名隧道
+  cf_api_mock_check="$(bash -c "
+    set -euo pipefail
+    OPS_SOURCE_ONLY=1 source '${OPS_SH}'
+    TTY_FD=0
+    eval \"\$(sed -n '/^  cf_api_provision_tunnel() {/,/^  }/p' '${OPS_SH}')\"
+    cf_ensure_jq() { return 0; }
+    default_cf_tunnel_name() { printf 'hk-edge-01'; }
+
+    # 场景 A：新建隧道（直接回车采用默认主机名）
+    cf_api_call() {
+      case \"\$2 \$3\" in
+        'GET /user/tokens/verify') printf '{\"success\":true,\"result\":{\"status\":\"active\"}}' ;;
+        'GET /accounts?per_page=50') printf '{\"success\":true,\"result\":[{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"MainAcct\"}]}' ;;
+        'GET /accounts/0123456789abcdef0123456789abcdef/cfd_tunnel?is_deleted=false&per_page=50') printf '{\"success\":true,\"result\":[]}' ;;
+        'POST /accounts/0123456789abcdef0123456789abcdef/cfd_tunnel') printf '{\"success\":true,\"result\":{\"id\":\"uuid-new-1\",\"token\":\"${SAMPLE_TOKEN}\"}}' ;;
+        *) return 1 ;;
+      esac
+    }
+    token=''; tname=''; tid=''
+    cf_api_provision_tunnel token tname tid <<< \$'fake-api-token\n\n' >/dev/null
+    [[ \"\$token\" == '${SAMPLE_TOKEN}' && \"\$tname\" == 'hk-edge-01' && \"\$tid\" == 'uuid-new-1' ]]
+
+    # 场景 B：同名隧道已存在 -> 回车确认复用并 GET /token
+    cf_api_call() {
+      case \"\$2 \$3\" in
+        'GET /user/tokens/verify') printf '{\"success\":true,\"result\":{\"status\":\"active\"}}' ;;
+        'GET /accounts?per_page=50') printf '{\"success\":true,\"result\":[{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"MainAcct\"}]}' ;;
+        'GET /accounts/0123456789abcdef0123456789abcdef/cfd_tunnel?is_deleted=false&per_page=50') printf '{\"success\":true,\"result\":[{\"id\":\"uuid-exist-2\",\"name\":\"hk-edge-01\",\"status\":\"inactive\"}]}' ;;
+        'GET /accounts/0123456789abcdef0123456789abcdef/cfd_tunnel/uuid-exist-2/token') printf '{\"success\":true,\"result\":\"${SAMPLE_TOKEN}\"}' ;;
+        *) return 1 ;;
+      esac
+    }
+    token=''; tname=''; tid=''
+    cf_api_provision_tunnel token tname tid <<< \$'fake-api-token\n\ny\n' >/dev/null
+    [[ \"\$token\" == '${SAMPLE_TOKEN}' && \"\$tname\" == 'hk-edge-01' && \"\$tid\" == 'uuid-exist-2' ]]
+    echo OK
+  ")"
+  assert_eq "cf_api_provision_tunnel create & reuse mocked E2E" "OK" "$cf_api_mock_check"
+fi
 
 echo
 echo "=== 8. 非 root 拦截与 errexit 隔离检查 ==="

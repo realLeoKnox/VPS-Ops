@@ -1,6 +1,6 @@
 # VPS Ops Toolkit (`ops.sh`)
 
-单文件 Linux VPS 运维工具箱（v1.4.0），兼容 Debian / Ubuntu / RHEL 系与 **Alpine Linux (BusyBox + OpenRC)**，将常用初始化、清理、SSH 安全与审计、网络测速和代理/DDNS/CF 隧道管理整合到一个交互式脚本中，支持交互菜单、子命令直达和 `curl ... | bash` 管道执行。
+单文件 Linux VPS 运维工具箱（v1.5.0），兼容 Debian / Ubuntu / RHEL 系与 **Alpine Linux (BusyBox + OpenRC)**，将常用初始化、清理、SSH 安全与审计、网络测速和代理/DDNS/CF 隧道管理整合到一个交互式脚本中，支持交互菜单、子命令直达和 `curl ... | bash` 管道执行。
 
 ## 功能列表
 
@@ -21,7 +21,7 @@
 | 13 | `install-self` | 安装/更新脚本到 `/usr/local/bin/ops`（别名 `update`），之后任意目录输入 `ops` 即可使用 |
 | 14 | `ssh` | SSH 安全配置（改端口并兼容 Ubuntu `ssh.socket`/防火墙/SELinux、改密码、粘贴或从 GitHub 拉取公钥、防锁死策略开关、`sshd -t` 自动回滚、备份恢复） |
 | 15 | `sshlog` | SSH 日志美化查询（兼容 `journalctl` / `auth.log` / `secure` / `/var/log/messages`：统计总览、最近成功/失败对齐表格、异常 IP/用户名 Top 10 柱状图、关键字筛选、实时彩色跟踪） |
-| 16 | `tunnel` | Cloudflare Tunnel (`cloudflared`) 管理（支持 Zero Trust Token 永久隧道 + `600` 权限凭据隔离、免账号 Quick Tunnel 临时穿透、协议 `auto/http2/quic` 与 IPv4/IPv6 切换、同时兼容 systemd 与 Alpine OpenRC） |
+| 16 | `tunnel` | Cloudflare Tunnel (`cloudflared`) 管理（支持 **API 令牌全自动创建/复用隧道且默认以当前主机名命名**、手动 Tunnel Token、免账号 Quick Tunnel 临时穿透、`600` 权限凭据隔离、协议 `auto/http2/quic` 与 IPv4/IPv6 切换、同时兼容 systemd 与 Alpine OpenRC） |
 
 ## 快速使用
 
